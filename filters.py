@@ -196,7 +196,7 @@ def sharpen(c, strength):
     return core.std.Expr([c, _blur(c, 1)], f"x x y - {1.5 * strength} * +")
 
 
-KERNELS = ["Lanczos", "Spline36", "Bicubic", "Bilinear", "Point"]
+KERNELS = ["Lanczos", "Spline36", "Spline64", "Bicubic", "Bilinear", "Point"]
 
 
 _SIZE, _PERCENT, _SCALE = ("mode", "size"), ("mode", "percent"), ("mode", "scale")
@@ -305,9 +305,16 @@ def temporal_fix(c, version, ai_strength, backend, tiles, strength, tr, denoise,
             import torch
 
             backend = "cuda" if torch.cuda.is_available() else "cpu"
-    return vs_temporalfix.model(
+    half = backend in (
+        "directml",
+        "tensorrt",
+    )  # these only take 16-bit float; the chain runs in RGB48
+    if half:
+        c = core.resize.Point(c, format=vs.RGBH)
+    out = vs_temporalfix.model(
         c, strength=float(ai_strength), backend=backend, tiles=tiles
     )
+    return core.resize.Point(out, format=vs.RGB48) if half else out
 
 
 @register(

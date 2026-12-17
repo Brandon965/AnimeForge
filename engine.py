@@ -9,6 +9,7 @@ import numpy as np
 import vapoursynth as vs
 
 import filters
+import onnx_export
 
 core = vs.core
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
@@ -144,7 +145,7 @@ class ClipGraph:
             if st["type"] == "filter":
                 clip = filters.FILTERS[st["name"]].fn(clip, **dict(filters.settings(st)))
             elif st["type"] == "model":
-                clip = self._model(clip, Model.get(st["path"]), int(st.get("tile", 512)))
+                                clip = self._model(clip, Model.get(st["path"], st.get("onnx", "off")), int(st.get("tile", 512)))
             else:
                 raise ValueError("VOSR 2 is image only. Untick it for video.")
         self.clip = clip
@@ -168,6 +169,36 @@ class ClipGraph:
         with self.clip.get_frame(n) as f:
             return np.dstack([np.asarray(f[p]) for p in range(3)])
 
+# ---------------- processing device ----------------
+DEVICES = {"auto": "Auto", "cpu": "CPU", "cuda": "CUDA (NVIDIA)", "directml": "DirectML (AMD / Intel / NVIDIA)"}
+PROVIDERS = {"cuda": "CUDAExecutionProvider", "directml": "DmlExecutionProvider"}
+last_device = ""  # where the most recent model actually ran
+
+
+def available_devices():
+    found = {"auto", "cpu"}
+    try:
+        import onnxruntime as ort
+        found |= {d for d, p in PROVIDERS.items() if p in ort.get_available_providers()}
+    except ImportError:
+        pass
+    try:
+        import torch
+        if torch.cuda.is_available():
+            found.add("cuda")
+    except ImportError:
+        pass
+    return found
+
+
+def set_device(name):
+    """Models reload on the new device the next time they're used."""
+    if name not in DEVICES:
+        raise ValueError(f"unknown device {name}")
+    with Model._lock:
+        filters.device = name
+        Model._loaded.clear()
+
 
 # ---------------- models ----------------
 class Model:
@@ -175,15 +206,22 @@ class Model:
     _loaded, _lock = OrderedDict(), threading.Lock()
 
     @classmethod
-    def get(cls, path):
+    def get(cls, path, onnx="off"):
+        """onnx: "off" runs the file as it is; "cached"/"temp" converts it to ONNX first."""
+        native = str(path).lower().endswith(".onnx")
+        key = (path, "off" if native else onnx)
         with cls._lock:
-            if path not in cls._loaded:
-                kind = OnnxModel if str(path).lower().endswith(".onnx") else cls
-                cls._loaded[path] = kind(path)
+            if key not in cls._loaded:
+                if native:
+                    cls._loaded[key] = OnnxModel(path)
+                elif onnx == "off":
+                    cls._loaded[key] = cls(path)
+                else:
+                    cls._loaded[key] = OnnxModel(onnx_export.onnx_for(path, keep=onnx == "cached"))
                 while len(cls._loaded) > 3:
                     cls._loaded.popitem(last=False)
-            cls._loaded.move_to_end(path)
-            return cls._loaded[path]
+            cls._loaded.move_to_end(key)
+            return cls._loaded[key]
 
     def __init__(self, path):
         import torch
@@ -192,7 +230,12 @@ class Model:
         if not isinstance(d, ImageModelDescriptor) or d.input_channels != 3:
             raise ValueError("not an RGB image-to-image model")
         self.torch, self.scale, self.d = torch, d.scale, d.eval()
-        self.dev = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+        cuda = torch.cuda.is_available()
+        best = "cuda" if cuda else "mps" if torch.backends.mps.is_available() else "cpu"
+        if filters.device == "cuda" and not cuda:
+            raise RuntimeError("CUDA is selected, but this PyTorch install can't use it.")
+        # PyTorch models have no DirectML route here, so they run on the CPU
+        self.dev = {"auto": best, "cuda": "cuda"}.get(filters.device, "cpu")
         self.half = self.dev == "cuda" and d.supports_half
         d.to(self.dev)
         if self.half:
@@ -200,7 +243,9 @@ class Model:
         self.lock = threading.Lock()
 
     def run(self, img16, tile=512, pad=16):
+        global last_device
         t, s = self.torch, self.scale
+        last_device = self.dev.upper()
         h, w, _ = img16.shape
         x = t.from_numpy(img16.astype(np.float32) / 65535).permute(2, 0, 1)[None]
         out = np.empty((h * s, w * s, 3), np.uint16)
@@ -223,10 +268,16 @@ class OnnxModel:
         import onnxruntime as ort
         have = ort.get_available_providers()
         want = ["CUDAExecutionProvider", "DmlExecutionProvider", "CoreMLExecutionProvider", "CPUExecutionProvider"]
+        if filters.device != "auto":
+            chosen = PROVIDERS.get(filters.device, "CPUExecutionProvider")
+            if chosen not in have:
+                raise RuntimeError(f"{DEVICES[filters.device]} is selected, but ONNX Runtime only offers {have}.")
+            want = list(dict.fromkeys([chosen, "CPUExecutionProvider"]))
+        use = [p for p in want if p in have]
         opts = ort.SessionOptions()
-        if "DmlExecutionProvider" in have:  # required by DirectML
+        if use[0] == "DmlExecutionProvider":  # required by DirectML
             opts.enable_mem_pattern = False
-        self.s = ort.InferenceSession(str(path), opts, providers=[p for p in want if p in have])
+        self.s = ort.InferenceSession(path if isinstance(path, bytes) else str(path), opts, providers=use)
         inputs, outputs = self.s.get_inputs(), self.s.get_outputs()
         shape = inputs[0].shape
         if len(inputs) != 1 or len(outputs) != 1 or len(shape) != 4 or shape[1] not in (3, "3"):
@@ -248,6 +299,9 @@ class OnnxModel:
         return self.s.run(None, {self.name: x})[0]
 
     def run(self, img16, tile=512, pad=16):
+        global last_device
+        # the session says what it really got, which can be CPU if the GPU failed to start
+        last_device = self.s.get_providers()[0].replace("ExecutionProvider", "").replace("Dml", "DirectML")
         s = self.scale
         h, w, _ = img16.shape
         # size of the block fed to the model, and of the part of it we keep
@@ -347,7 +401,7 @@ class Processor:
                 continue
             img = flush(img)
             if st["type"] == "model":
-                img = Model.get(st["path"]).run(img, tile=int(st.get("tile", 512)))
+                img = Model.get(st["path"], st.get("onnx", "off")).run(img, tile=int(st.get("tile", 512)))
             elif st["type"] == "vosr2":
                 if not is_image:
                     raise ValueError("VOSR 2 is image only. Untick it for video.")

@@ -6,6 +6,12 @@
 Python 3.12+ and `ffmpeg` on PATH. For NVIDIA, install the CUDA build of torch from pytorch.org.
 
 ## Use
+- AMD / Intel: set an upscale model's "Run as ONNX" to On and choose DirectML. "Keep converted file"
+  saves it for next time (Settings > Clear converted ONNX cache deletes them); "don't keep" converts
+  again each launch. "Export to ONNX" saves a copy wherever you like. Not every model can convert.
+- Settings > Processing device picks Auto, CPU, CUDA or DirectML for upscale models. For ONNX models
+  install one of onnxruntime, onnxruntime-directml or onnxruntime-gpu, never two. PyTorch models
+  (.pth, .safetensors) can't use DirectML and run on the CPU when it's selected.
 - File > Open, then "+ Add to chain". The chain runs top to bottom; drag an effect's header to reorder,
   untick to bypass, and click its arrow to show or hide its settings.
 - Resize: width x height or percent. Leave one side at 0 to keep the aspect ratio. With both set it

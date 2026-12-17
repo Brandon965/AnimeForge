@@ -3,8 +3,8 @@ import copy, importlib, json, queue, sys, threading
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QObject, QProcess, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QImage, QKeySequence, QPainter, QPen, QShortcut
+from PySide6.QtCore import QObject, QProcess, QSettings, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QActionGroup, QColor, QImage, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDockWidget, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel,
                                QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSlider, QSpinBox,
                                QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDockWidget, 
 import deps
 import engine
 import filters
+import onnx_export
 
 STYLE = """
 QWidget{background:#1d1d1d;color:#b9b9b9;font-family:"Segoe UI","Source Sans 3",sans-serif;font-size:12px}
@@ -326,6 +327,7 @@ class Main(QMainWindow):
         self.chain, self.models, self.vosr_repo = [], {}, None
         self.closed = set()  # effects whose dropdown is shut
         self.busy, self.stop = False, threading.Event()
+        self.preview_reset = False
         self.sig = Signals()
         self.jobs = queue.Queue(maxsize=1)
         self.preview_proc = engine.Processor()
@@ -368,7 +370,24 @@ class Main(QMainWindow):
             m.addAction(act)
         act = QAction("Plugin requirements…", self, shortcut=QKeySequence("Ctrl+,"))
         act.triggered.connect(lambda _=False: self.show_requirements())
-        self.menuBar().addMenu("Settings").addAction(act)
+        settings = self.menuBar().addMenu("Settings")
+        settings.addAction(act)
+        clear = QAction("Clear converted ONNX cache", self)
+        clear.triggered.connect(lambda _=False: self.clear_onnx_cache())
+        settings.addAction(clear)
+        self.device_menu = settings.addMenu("Processing device")
+        self.device_menu.aboutToShow.connect(self.mark_devices)  # checking is slow, so only when opened
+        group = QActionGroup(self)
+        self.device_acts = {}
+        for key, label in engine.DEVICES.items():
+            a = QAction(label, self, checkable=True)
+            a.triggered.connect(lambda _=False, k=key: self.choose_device(k))
+            group.addAction(a)
+            self.device_menu.addAction(a)
+            self.device_acts[key] = a
+        saved = QSettings("AnimeForge", "AnimeForge").value("device", "auto")
+        engine.set_device(saved if saved in engine.DEVICES else "auto")
+        self.device_acts[filters.device].setChecked(True)       
         self.missing_btn = QPushButton()
         self.missing_btn.clicked.connect(lambda _=False: self.show_requirements())
         self.statusBar().addPermanentWidget(self.missing_btn)
@@ -388,6 +407,25 @@ class Main(QMainWindow):
         self.sig.done.connect(lambda: setattr(self, "busy", False))
         self.fill_sources()
         threading.Thread(target=self.preview_worker, daemon=True).start()
+
+            # ---- processing device ----
+    def mark_devices(self):
+        have = engine.available_devices()
+        for key, a in self.device_acts.items():
+            a.setEnabled(key in have)
+            a.setText(engine.DEVICES[key] + ("" if key in have else "  (not installed)"))
+
+    def choose_device(self, key):
+        if self.busy:
+            self.device_acts[filters.device].setChecked(True)
+            return self.sig.error.emit("Wait for the render to finish before switching devices.")
+        engine.set_device(key)
+        QSettings("AnimeForge", "AnimeForge").setValue("device", key)
+        self.device_acts[key].setChecked(True)
+        self.preview_reset = True  # cached previews came from the old device
+        self.statusBar().showMessage(f"Processing device: {engine.DEVICES[key]}")
+        self.refresh()
+
 
     # ---- plugin requirements ----
     def check_requirements(self):
@@ -547,6 +585,16 @@ class Main(QMainWindow):
             tile.setSingleStep(64)
             tile.setToolTip("Lower this if the GPU runs out of memory")
             form.addRow("Tile size", tile)
+            if not st["path"].lower().endswith(".onnx"):
+                mode = QComboBox()
+                mode.addItem("Off (PyTorch)", "off")
+                mode.addItem("On, keep converted file", "cached")
+                mode.addItem("On, don't keep", "temp")
+                mode.setCurrentIndex(mode.findData(st.get("onnx", "off")))
+                mode.setToolTip("Converts to ONNX so it can use DirectML. The first run takes longer.")
+                mode.activated.connect(lambda _: put("onnx", mode.currentData()))
+                form.addRow("Run as ONNX", mode)
+                form.addRow("", self.button("Export to ONNX…", lambda: self.export_onnx(st["path"])))
         else:
             form.addRow("Upscale", spin("scale", 1, 4, 4))
         return box
@@ -613,6 +661,35 @@ class Main(QMainWindow):
                 body.setSizeHint(0, widget.sizeHint())
         self.list.scheduleDelayedItemsLayout()
 
+    def export_onnx(self, src):
+        if self.busy:
+            return self.sig.error.emit("Wait for the current job to finish first.")
+        dst, _ = QFileDialog.getSaveFileName(self, "Export to ONNX", str(Path(src).with_suffix(".onnx")), "ONNX (*.onnx)")
+        if not dst:
+            return
+        if not dst.lower().endswith(".onnx"):
+            dst += ".onnx"
+        self.busy = True
+        self.sig.status.emit("Converting to ONNX…")
+
+        def work():
+            try:
+                with engine.Model._lock:  # one conversion at a time
+                    onnx_export.write(dst, onnx_export.convert(src))
+                self.sig.status.emit(f"Saved {dst}")
+            except Exception as e:
+                self.sig.status.emit("ONNX export failed")
+                self.sig.error.emit(str(e))
+            finally:
+                self.sig.done.emit()
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def clear_onnx_cache(self):
+        onnx_export.clear_cache()
+        self.statusBar().showMessage("Converted ONNX files deleted.")
+
+
     def move_step(self, src, dst):
         """Move step src so it lands before what is now at index dst."""
         if not 0 <= src < len(self.chain):
@@ -654,7 +731,8 @@ class Main(QMainWindow):
         chain = copy.deepcopy(engine.chain_for(n, self.chain, self.timeline.regions))
         if choice.startswith("Chain using "):
             name = choice[len("Chain using "):]
-            swap = {"type": "model", "name": name, "path": self.models[name], "on": True}
+            old = next((s for s in chain if s["type"] == "model"), {})
+            swap = {**old, "type": "model", "name": name, "path": self.models[name], "on": True}
             at = next((i for i, s in enumerate(chain) if s["type"] in ("model", "vosr2")), len(chain))
             chain = [s for s in chain if s["type"] == "filter"]
             chain.insert(at, swap)
@@ -734,8 +812,14 @@ class Main(QMainWindow):
             ticket, img, ca, cb, still, path, n = self.jobs.get()
             if ticket != self.ticket:
                 continue
+            if self.preview_reset:
+                self.preview_reset = False
+                cache.clear()
             try:
-                self.sig.status.emit("Processing preview…")
+                converting = any(s.get("onnx", "off") != "off" for s in ca + cb)
+                self.sig.status.emit("Processing preview… (converting to ONNX can take a while)" if converting
+                                     else "Processing preview…")
+                engine.last_device = ""
                 out = []
                 for c in (ca, cb):
                     temporal = not still and any(map(filters.is_temporal, c))
@@ -747,7 +831,8 @@ class Main(QMainWindow):
                                           else self.preview_proc.run(img, c, still))
                     out.append(cache[key])
                 self.sig.preview.emit(ticket, *out)
-                self.sig.status.emit(f"B: {out[1].width()}x{out[1].height()}")
+                ran = f"  |  model ran on {engine.last_device}" if engine.last_device else ""
+                self.sig.status.emit(f"B: {out[1].width()}x{out[1].height()}{ran}")
             except Exception as e:
                 self.sig.status.emit(f"Preview failed: {e}")
 
@@ -807,6 +892,7 @@ class Main(QMainWindow):
                 assert s["type"] in ("filter", "model", "vosr2") and "name" in s and "on" in s
                 assert s["type"] != "filter" or filters.valid(s)
                 assert s["type"] != "model" or 64 <= int(s.get("tile", 512)) <= 2048
+                assert s.get("onnx", "off") in ("off", "cached", "temp")
                 assert s["type"] != "vosr2" or 1 <= int(s["scale"]) <= 4
         except Exception:
             return self.sig.error.emit("That isn't a chain preset.")

@@ -4,5 +4,4 @@ numpy
 vapoursynth
 torch
 spandrel
-onnxruntime
-onnxruntime-directml
+onnx

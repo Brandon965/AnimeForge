@@ -13,6 +13,8 @@ import deps
 core = vs.core
 source = threading.local()
 
+device = "auto"
+
 
 # ---------------- setting types ----------------
 @dataclass
@@ -297,10 +299,12 @@ def temporal_fix(c, version, ai_strength, backend, tiles, strength, tr, denoise,
         return vs_temporalfix.classic(
             c, strength=strength, tr=tr, denoise=denoise, debug=debug
         )
-    if backend == "auto":
-        import torch
+    if backend == "auto":  # follow the app-wide processing device
+        backend = device
+        if backend == "auto":
+            import torch
 
-        backend = "cuda" if torch.cuda.is_available() else "cpu"
+            backend = "cuda" if torch.cuda.is_available() else "cpu"
     return vs_temporalfix.model(
         c, strength=float(ai_strength), backend=backend, tiles=tiles
     )

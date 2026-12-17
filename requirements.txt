@@ -1,0 +1,8 @@
+PySide6
+av
+numpy
+vapoursynth
+torch
+spandrel
+onnxruntime
+onnxruntime-directml
